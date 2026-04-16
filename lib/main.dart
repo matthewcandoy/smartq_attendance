@@ -1,8 +1,11 @@
 ﻿import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
+import 'package:qr_code_tools/qr_code_tools.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 // ---------------------------------------------------------------------------
@@ -64,11 +67,11 @@ class EmployeeInfo {
   });
 
   factory EmployeeInfo.fromJson(Map<String, dynamic> j) => EmployeeInfo(
-        id: j['id'] is int ? j['id'] : int.parse(j['id'].toString()),
-        name: j['name'] ?? '',
-        role: j['role'] ?? '',
-        picture: j['picture'] as String?,
-      );
+    id: j['id'] is int ? j['id'] : int.parse(j['id'].toString()),
+    name: j['name'] ?? '',
+    role: j['role'] ?? '',
+    picture: j['picture'] as String?,
+  );
 }
 
 enum AppView { home, success, manualInput, onsiteService, settings }
@@ -123,9 +126,11 @@ Future<Map<String, dynamic>> postAttendance(
   };
   try {
     final res = await http
-        .post(uri,
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode(body))
+        .post(
+          uri,
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode(body),
+        )
         .timeout(const Duration(seconds: 10));
 
     if (res.statusCode == 200 || res.statusCode == 201) {
@@ -135,7 +140,11 @@ Future<Map<String, dynamic>> postAttendance(
 
     // 409 = already clocked in → caller should retry with OUT
     final data = jsonDecode(res.body) as Map<String, dynamic>;
-    return {'ok': false, 'status': res.statusCode, 'error': data['error'] ?? data['message'] ?? 'Error'};
+    return {
+      'ok': false,
+      'status': res.statusCode,
+      'error': data['error'] ?? data['message'] ?? 'Error',
+    };
   } catch (e) {
     return {'ok': false, 'error': 'Network error: $e'};
   }
@@ -167,8 +176,13 @@ class _HomePageState extends State<HomePage> {
   // Onsite screen
   final _onsiteIdCtrl = TextEditingController();
   final _onsiteSiteCtrl = TextEditingController();
+  final _onsiteTimeInCtrl = TextEditingController();
+  final _onsiteTimeOutCtrl = TextEditingController();
   bool _onsiteLoading = false;
   String _onsiteError = '';
+
+  // QR upload
+  bool _isProcessingQr = false;
 
   // Settings screen
   final _serverUrlCtrl = TextEditingController();
@@ -192,6 +206,8 @@ class _HomePageState extends State<HomePage> {
     _manualIdCtrl.dispose();
     _onsiteIdCtrl.dispose();
     _onsiteSiteCtrl.dispose();
+    _onsiteTimeInCtrl.dispose();
+    _onsiteTimeOutCtrl.dispose();
     _serverUrlCtrl.dispose();
     super.dispose();
   }
@@ -201,6 +217,29 @@ class _HomePageState extends State<HomePage> {
     if (mounted) setState(() => _serverUrl = url);
   }
 
+  Future<void> _showUploadMessage() async {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'QR upload is not available yet. Please use Manual Input or Onsite Service.',
+        ),
+      ),
+    );
+  }
+
+  Future<TimeOfDay?> _pickTime(TextEditingController controller) async {
+    final initialTime = TimeOfDay.now();
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: initialTime,
+    );
+    if (picked != null) {
+      controller.text = picked.format(context);
+    }
+    return picked;
+  }
+
   void _goHome() {
     setState(() {
       _view = AppView.home;
@@ -208,6 +247,8 @@ class _HomePageState extends State<HomePage> {
       _manualIdCtrl.clear();
       _onsiteIdCtrl.clear();
       _onsiteSiteCtrl.clear();
+      _onsiteTimeInCtrl.clear();
+      _onsiteTimeOutCtrl.clear();
       _manualError = '';
       _onsiteError = '';
     });
@@ -223,6 +264,126 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
+  void _showQrMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  int? _parseEmployeeIdFromQr(String qrData) {
+    final raw = qrData.trim();
+    if (raw.isEmpty) return null;
+
+    final empId = int.tryParse(raw);
+    if (empId != null) return empId;
+
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        final dynamic idField =
+            decoded['employeeId'] ?? decoded['id'] ?? decoded['empId'];
+        if (idField is int) return idField;
+        if (idField is String) return int.tryParse(idField);
+      }
+    } catch (_) {
+      // Ignore invalid JSON
+    }
+
+    final digits = RegExp(r'\d+').firstMatch(raw)?.group(0);
+    return digits != null ? int.tryParse(digits) : null;
+  }
+
+  Future<String?> _processEmployeeAttendance(int empId) async {
+    final emp = await fetchEmployee(_serverUrl, empId);
+    if (!mounted) return 'Operation cancelled.';
+    if (emp == null) return 'Employee not found.';
+
+    var result = await postAttendance(
+      _serverUrl,
+      employeeId: empId,
+      action: 'IN',
+      location: 'OFFICE',
+    );
+    if (!mounted) return 'Operation cancelled.';
+
+    String finalAction = 'IN';
+    if (!result['ok'] && result['status'] == 409) {
+      result = await postAttendance(
+        _serverUrl,
+        employeeId: empId,
+        action: 'OUT',
+        location: 'OFFICE',
+      );
+      finalAction = 'OUT';
+    }
+
+    if (!mounted) return 'Operation cancelled.';
+    if (result['ok'] == true) {
+      _showSuccess(
+        SuccessInfo(
+          employee: emp,
+          action: finalAction,
+          time: result['time'].toString(),
+        ),
+      );
+      return null;
+    }
+
+    return result['error'] ?? 'Something went wrong.';
+  }
+
+  Future<void> _submitQrData(String qrData) async {
+    final empId = _parseEmployeeIdFromQr(qrData);
+    if (empId == null) {
+      _showQrMessage('Invalid QR code. Please upload a valid employee QR.');
+      setState(() => _isProcessingQr = false);
+      return;
+    }
+
+    final error = await _processEmployeeAttendance(empId);
+    if (!mounted) return;
+
+    if (error != null) {
+      _showQrMessage(error);
+      setState(() => _isProcessingQr = false);
+    }
+  }
+
+  Future<void> _pickAndProcessQrImage() async {
+    final ImagePicker picker = ImagePicker();
+    final XFile? image = await picker.pickImage(source: ImageSource.gallery);
+
+    if (image == null) return;
+
+    setState(() => _isProcessingQr = true);
+
+    try {
+      final qrData = await _decodeQrFromImage(File(image.path));
+      if (qrData != null) {
+        await _submitQrData(qrData);
+      } else {
+        _showQrMessage(
+          'No QR code found in the selected image. Please try a different image.',
+        );
+      }
+    } catch (e) {
+      _showQrMessage('Failed to process the image. Please try again.');
+    } finally {
+      setState(() => _isProcessingQr = false);
+    }
+  }
+
+  Future<String?> _decodeQrFromImage(File imageFile) async {
+    try {
+      // Use qr_code_tools to decode the QR code from the image file
+      final data = await QrCodeToolsPlugin.decodeFrom(imageFile.path);
+      return data;
+    } catch (e) {
+      return null;
+    }
+  }
+
   // ---- Manual Input (clock in / out by typing ID) -------------------------
 
   Future<void> _submitManualId() async {
@@ -235,34 +396,17 @@ class _HomePageState extends State<HomePage> {
       return;
     }
 
-    setState(() { _manualLoading = true; _manualError = ''; });
+    setState(() {
+      _manualLoading = true;
+      _manualError = '';
+    });
 
-    final emp = await fetchEmployee(_serverUrl, empId);
+    final error = await _processEmployeeAttendance(empId);
     if (!mounted) return;
 
-    if (emp == null) {
-      setState(() { _manualLoading = false; _manualError = 'Employee not found.'; });
-      return;
-    }
-
-    // Try IN first
-    var result = await postAttendance(_serverUrl, employeeId: empId, action: 'IN', location: 'OFFICE');
-    if (!mounted) return;
-
-    String finalAction = 'IN';
-    if (!result['ok'] && result['status'] == 409) {
-      // Already clocked in — clock out instead
-      result = await postAttendance(_serverUrl, employeeId: empId, action: 'OUT', location: 'OFFICE');
-      finalAction = 'OUT';
-    }
-
-    if (!mounted) return;
     setState(() => _manualLoading = false);
-
-    if (result['ok'] == true) {
-      _showSuccess(SuccessInfo(employee: emp, action: finalAction, time: result['time'].toString()));
-    } else {
-      setState(() => _manualError = result['error'] ?? 'Something went wrong.');
+    if (error != null) {
+      setState(() => _manualError = error);
     }
   }
 
@@ -283,13 +427,19 @@ class _HomePageState extends State<HomePage> {
       return;
     }
 
-    setState(() { _onsiteLoading = true; _onsiteError = ''; });
+    setState(() {
+      _onsiteLoading = true;
+      _onsiteError = '';
+    });
 
     final emp = await fetchEmployee(_serverUrl, empId);
     if (!mounted) return;
 
     if (emp == null) {
-      setState(() { _onsiteLoading = false; _onsiteError = 'Employee not found.'; });
+      setState(() {
+        _onsiteLoading = false;
+        _onsiteError = 'Employee not found.';
+      });
       return;
     }
 
@@ -304,12 +454,20 @@ class _HomePageState extends State<HomePage> {
     setState(() => _onsiteLoading = false);
 
     if (result['ok'] == true) {
-      _showSuccess(SuccessInfo(employee: emp, action: 'ONSITE', time: result['time'].toString(), site: site));
+      _showSuccess(
+        SuccessInfo(
+          employee: emp,
+          action: 'ONSITE',
+          time: result['time'].toString(),
+          site: site,
+        ),
+      );
     } else {
       // Common case: forgot to clock in first
       String err = result['error'] ?? 'Something went wrong.';
       if ((result['status'] ?? 0) == 409) {
-        err = 'You have not clocked in yet today. Please use Manual Input to clock in first.';
+        err =
+            'You have not clocked in yet today. Please use Manual Input to clock in first.';
       }
       setState(() => _onsiteError = err);
     }
@@ -323,9 +481,9 @@ class _HomePageState extends State<HomePage> {
     await saveServerUrl(url);
     if (!mounted) return;
     setState(() => _serverUrl = url.replaceAll(RegExp(r'/+$'), ''));
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Server URL saved.')),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('Server URL saved.')));
     _goHome();
   }
 
@@ -358,6 +516,9 @@ class _HomePageState extends State<HomePage> {
   PreferredSizeWidget _buildAppBar() {
     return AppBar(
       backgroundColor: Colors.white,
+      surfaceTintColor: Colors.white,
+      shadowColor: Colors.transparent,
+      scrolledUnderElevation: 0,
       elevation: 0,
       toolbarHeight: 80,
       centerTitle: true,
@@ -367,11 +528,15 @@ class _HomePageState extends State<HomePage> {
         fit: BoxFit.contain,
         errorBuilder: (_, __, ___) => const Text(
           'SmartQ',
-          style: TextStyle(color: Color(0xFF32AD32), fontWeight: FontWeight.bold, fontSize: 22),
+          style: TextStyle(
+            color: Color(0xFF32AD32),
+            fontWeight: FontWeight.bold,
+            fontSize: 22,
+          ),
         ),
       ),
       actions: [
-        if (_view == AppView.home)
+        if (_view != AppView.success)
           IconButton(
             icon: const Icon(Icons.settings, color: Color(0xFF32AD32)),
             onPressed: () {
@@ -397,71 +562,128 @@ class _HomePageState extends State<HomePage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Clock
-        Text(timeStr,
-            textAlign: TextAlign.center,
-            style: const TextStyle(fontSize: 36, fontWeight: FontWeight.bold, color: Color(0xFF32AD32))),
-        const SizedBox(height: 4),
-        Text(dateStr,
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 14, color: Colors.grey[600])),
-        const SizedBox(height: 32),
-
-        // Reminder banner
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          decoration: BoxDecoration(
-            color: Colors.green[50],
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: const Color(0xFF32AD32)),
-          ),
-          child: Text(
-            'REMINDER: For onsite service, tap ONSITE SERVICE after clocking in. '
-            'Do not forget to TIME OUT — your attendance record serves as your activity log.',
-            style: TextStyle(fontSize: 12, color: Colors.green[800]),
-            textAlign: TextAlign.center,
-          ),
-        ),
-        const SizedBox(height: 32),
-
-        // Main action
-        ElevatedButton.icon(
-          onPressed: () {
-            _manualIdCtrl.clear();
-            setState(() { _view = AppView.manualInput; _manualError = ''; });
-          },
-          icon: const Icon(Icons.badge, color: Colors.white),
-          label: const Text('CLOCK IN / CLOCK OUT',
-              style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
-          style: ElevatedButton.styleFrom(
-            backgroundColor: const Color(0xFF32AD32),
-            padding: const EdgeInsets.symmetric(vertical: 18),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        Text(
+          'Upload your QR',
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            fontSize: 28,
+            fontWeight: FontWeight.bold,
+            color: Color(0xFF32AD32),
           ),
         ),
         const SizedBox(height: 16),
-
-        // Onsite
-        OutlinedButton.icon(
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+          decoration: BoxDecoration(
+            color: Colors.green[50],
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFF32AD32)),
+          ),
+          child: const Text(
+            'REMINDER: For onsite service, click ONSITE SERVICE to time out. Don\'t forget to TIME OUT after office or during onsite service because your attendance serves as your activity.',
+            style: TextStyle(fontSize: 13, color: Color(0xFF2D7A2D)),
+            textAlign: TextAlign.center,
+          ),
+        ),
+        const SizedBox(height: 16),
+        Container(
+          height: 260,
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: const Color(0xFF32AD32), width: 2),
+          ),
+          child: const Center(
+            child: Icon(Icons.qr_code, size: 120, color: Color(0xFF32AD32)),
+          ),
+        ),
+        const SizedBox(height: 24),
+        ElevatedButton(
+          onPressed: _isProcessingQr ? null : _pickAndProcessQrImage,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFF32AD32),
+            padding: const EdgeInsets.symmetric(vertical: 18),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+          child: _isProcessingQr
+              ? const SizedBox(
+                  height: 20,
+                  width: 20,
+                  child: CircularProgressIndicator(
+                    color: Colors.white,
+                    strokeWidth: 2,
+                  ),
+                )
+              : const Text(
+                  'UPLOAD',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 18,
+                  ),
+                ),
+        ),
+        const SizedBox(height: 24),
+        OutlinedButton(
           onPressed: () {
             _onsiteIdCtrl.clear();
             _onsiteSiteCtrl.clear();
-            setState(() { _view = AppView.onsiteService; _onsiteError = ''; });
+            _onsiteTimeInCtrl.clear();
+            _onsiteTimeOutCtrl.clear();
+            setState(() {
+              _view = AppView.onsiteService;
+              _onsiteError = '';
+            });
           },
-          icon: const Icon(Icons.location_on, color: Color(0xFF32AD32)),
-          label: const Text('ONSITE SERVICE',
-              style: TextStyle(color: Color(0xFF32AD32), fontWeight: FontWeight.bold, fontSize: 16)),
           style: OutlinedButton.styleFrom(
             side: const BorderSide(color: Color(0xFF32AD32), width: 2),
             padding: const EdgeInsets.symmetric(vertical: 18),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+          child: const Text(
+            'ONSITE SERVICE',
+            style: TextStyle(
+              color: Color(0xFF32AD32),
+              fontWeight: FontWeight.bold,
+              fontSize: 16,
+            ),
           ),
         ),
-
-        const SizedBox(height: 32),
-        Text('Server: $_serverUrl',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 11, color: Colors.grey[400])),
+        const SizedBox(height: 12),
+        OutlinedButton(
+          onPressed: () {
+            _manualIdCtrl.clear();
+            setState(() {
+              _view = AppView.manualInput;
+              _manualError = '';
+            });
+          },
+          style: OutlinedButton.styleFrom(
+            side: const BorderSide(color: Color(0xFF32AD32), width: 2),
+            padding: const EdgeInsets.symmetric(vertical: 18),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+          child: const Text(
+            'MANUAL INPUT',
+            style: TextStyle(
+              color: Color(0xFF32AD32),
+              fontWeight: FontWeight.bold,
+              fontSize: 16,
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        Text(
+          'Server: $_serverUrl',
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 11, color: Colors.grey[500]),
+        ),
       ],
     );
   }
@@ -494,14 +716,21 @@ class _HomePageState extends State<HomePage> {
         const SizedBox(height: 16),
         Icon(Icons.check_circle, color: const Color(0xFF32AD32), size: 80),
         const SizedBox(height: 16),
-        Text(actionLabel,
-            textAlign: TextAlign.center,
-            style: const TextStyle(
-                fontSize: 24, fontWeight: FontWeight.bold, color: Color(0xFF32AD32))),
+        Text(
+          actionLabel,
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            fontSize: 24,
+            fontWeight: FontWeight.bold,
+            color: Color(0xFF32AD32),
+          ),
+        ),
         const SizedBox(height: 8),
-        Text('Screenshot this as proof of attendance',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+        Text(
+          'Screenshot this as proof of attendance',
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+        ),
         const SizedBox(height: 24),
         Container(
           padding: const EdgeInsets.all(20),
@@ -515,26 +744,33 @@ class _HomePageState extends State<HomePage> {
               // Photo or fallback
               _buildEmployeePhoto(info.employee.picture),
               const SizedBox(height: 16),
-              Text(info.employee.name,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                      fontSize: 20, fontWeight: FontWeight.bold, color: Color(0xFF32AD32))),
-              Text(info.employee.role,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 14, color: Colors.grey[600])),
+              Text(
+                info.employee.name,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF32AD32),
+                ),
+              ),
+              Text(
+                info.employee.role,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 14, color: Colors.grey[600]),
+              ),
               const Divider(height: 24),
               _infoRow('Employee ID', info.employee.id.toString()),
               _infoRow('Time', timeStr),
-              _infoRow('Date', DateFormat('EEEE, MMMM d, yyyy').format(DateTime.now())),
+              _infoRow(
+                'Date',
+                DateFormat('EEEE, MMMM d, yyyy').format(DateTime.now()),
+              ),
               if (info.site != null) _infoRow('Site', info.site!),
             ],
           ),
         ),
         const SizedBox(height: 24),
-        TextButton(
-          onPressed: _goHome,
-          child: const Text('Back to Home'),
-        ),
+        TextButton(onPressed: _goHome, child: const Text('Back to Home')),
       ],
     );
   }
@@ -548,24 +784,31 @@ class _HomePageState extends State<HomePage> {
       } catch (_) {}
     }
     return CircleAvatar(
-        radius: 48,
-        backgroundColor: Colors.grey[200],
-        child: const Icon(Icons.person, size: 48, color: Colors.grey));
+      radius: 48,
+      backgroundColor: Colors.grey[200],
+      child: const Icon(Icons.person, size: 48, color: Colors.grey),
+    );
   }
 
   Widget _infoRow(String label, String value) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(label, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
-            Expanded(
-                child: Text(value,
-                    textAlign: TextAlign.end,
-                    style: const TextStyle(fontSize: 14))),
-          ],
+    padding: const EdgeInsets.symmetric(vertical: 6),
+    child: Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Text(
+          label,
+          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
         ),
-      );
+        Expanded(
+          child: Text(
+            value,
+            textAlign: TextAlign.end,
+            style: const TextStyle(fontSize: 14),
+          ),
+        ),
+      ],
+    ),
+  );
 
   // ---- Manual Input screen ------------------------------------------------
 
@@ -574,57 +817,81 @@ class _HomePageState extends State<HomePage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const SizedBox(height: 8),
-        Text('Clock In / Clock Out',
-            textAlign: TextAlign.center,
-            style: const TextStyle(
-                fontSize: 26, fontWeight: FontWeight.bold, color: Color(0xFF32AD32))),
-        const SizedBox(height: 8),
-        Text('Enter your Employee ID',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 14, color: Colors.grey[600])),
-        const SizedBox(height: 32),
+        Text(
+          'Input your Employee ID',
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            fontSize: 26,
+            fontWeight: FontWeight.bold,
+            color: Color(0xFF32AD32),
+          ),
+        ),
+        const SizedBox(height: 24),
         TextField(
           controller: _manualIdCtrl,
           keyboardType: TextInputType.number,
           autofocus: true,
           onSubmitted: (_) => _submitManualId(),
           decoration: InputDecoration(
-            labelText: 'Employee ID',
+            hintText: 'Enter Employee ID',
             labelStyle: const TextStyle(fontWeight: FontWeight.bold),
-            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-            contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
-            prefixIcon: const Icon(Icons.badge),
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 18,
+            ),
+            prefixIcon: const Icon(Icons.badge, color: Color(0xFF32AD32)),
           ),
         ),
         if (_manualError.isNotEmpty) ...[
           const SizedBox(height: 12),
-          Text(_manualError,
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: Colors.red, fontSize: 13)),
+          Text(
+            _manualError,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.red, fontSize: 13),
+          ),
         ],
-        const SizedBox(height: 24),
+        const SizedBox(height: 28),
         ElevatedButton(
           onPressed: _manualLoading ? null : _submitManualId,
           style: ElevatedButton.styleFrom(
             backgroundColor: const Color(0xFF32AD32),
-            padding: const EdgeInsets.symmetric(vertical: 16),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            padding: const EdgeInsets.symmetric(vertical: 18),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
           ),
           child: _manualLoading
-              ? const SizedBox(height: 20, width: 20,
-                  child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
-              : const Text('SUBMIT',
-                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
+              ? const SizedBox(
+                  height: 20,
+                  width: 20,
+                  child: CircularProgressIndicator(
+                    color: Colors.white,
+                    strokeWidth: 2,
+                  ),
+                )
+              : const Text(
+                  'ENTER',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 16,
+                  ),
+                ),
         ),
         const SizedBox(height: 12),
         OutlinedButton(
           onPressed: _goHome,
           style: OutlinedButton.styleFrom(
-            padding: const EdgeInsets.symmetric(vertical: 16),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            padding: const EdgeInsets.symmetric(vertical: 18),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
           ),
-          child: const Text('CANCEL',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+          child: const Text(
+            'CANCEL',
+            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+          ),
         ),
       ],
     );
@@ -637,22 +904,13 @@ class _HomePageState extends State<HomePage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const SizedBox(height: 8),
-        Text('Onsite Service',
-            textAlign: TextAlign.center,
-            style: const TextStyle(
-                fontSize: 26, fontWeight: FontWeight.bold, color: Color(0xFF32AD32))),
-        const SizedBox(height: 8),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: Colors.amber[50],
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: Colors.amber.shade300),
-          ),
-          child: const Text(
-            'You must have already clocked in today before using Onsite Service.',
-            style: TextStyle(fontSize: 12),
-            textAlign: TextAlign.center,
+        Text(
+          'Onsite Service',
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            fontSize: 26,
+            fontWeight: FontWeight.bold,
+            color: Color(0xFF32AD32),
           ),
         ),
         const SizedBox(height: 24),
@@ -660,11 +918,13 @@ class _HomePageState extends State<HomePage> {
           controller: _onsiteIdCtrl,
           keyboardType: TextInputType.number,
           decoration: InputDecoration(
-            labelText: 'Employee ID',
+            hintText: 'EMPLOYEE ID',
             labelStyle: const TextStyle(fontWeight: FontWeight.bold),
-            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-            contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
-            prefixIcon: const Icon(Icons.badge),
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 18,
+            ),
           ),
         ),
         const SizedBox(height: 16),
@@ -672,42 +932,94 @@ class _HomePageState extends State<HomePage> {
           controller: _onsiteSiteCtrl,
           textCapitalization: TextCapitalization.words,
           decoration: InputDecoration(
-            labelText: 'Site / Location Name',
+            hintText: 'SITE',
             labelStyle: const TextStyle(fontWeight: FontWeight.bold),
-            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-            contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
-            prefixIcon: const Icon(Icons.location_on),
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 18,
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          controller: _onsiteTimeInCtrl,
+          readOnly: true,
+          onTap: () => _pickTime(_onsiteTimeInCtrl),
+          decoration: InputDecoration(
+            hintText: 'TIME IN',
+            labelStyle: const TextStyle(fontWeight: FontWeight.bold),
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 18,
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          controller: _onsiteTimeOutCtrl,
+          readOnly: true,
+          onTap: () => _pickTime(_onsiteTimeOutCtrl),
+          decoration: InputDecoration(
+            hintText: 'TIME OUT',
+            labelStyle: const TextStyle(fontWeight: FontWeight.bold),
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 18,
+            ),
           ),
         ),
         if (_onsiteError.isNotEmpty) ...[
           const SizedBox(height: 12),
-          Text(_onsiteError,
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: Colors.red, fontSize: 13)),
+          Text(
+            _onsiteError,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.red, fontSize: 13),
+          ),
         ],
-        const SizedBox(height: 24),
+        const SizedBox(height: 28),
         ElevatedButton(
           onPressed: _onsiteLoading ? null : _submitOnsite,
           style: ElevatedButton.styleFrom(
             backgroundColor: const Color(0xFF32AD32),
-            padding: const EdgeInsets.symmetric(vertical: 16),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            padding: const EdgeInsets.symmetric(vertical: 18),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
           ),
           child: _onsiteLoading
-              ? const SizedBox(height: 20, width: 20,
-                  child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
-              : const Text('CONFIRM ONSITE',
-                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
+              ? const SizedBox(
+                  height: 20,
+                  width: 20,
+                  child: CircularProgressIndicator(
+                    color: Colors.white,
+                    strokeWidth: 2,
+                  ),
+                )
+              : const Text(
+                  'SAVE SCHEDULE',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 16,
+                  ),
+                ),
         ),
         const SizedBox(height: 12),
         OutlinedButton(
           onPressed: _goHome,
           style: OutlinedButton.styleFrom(
-            padding: const EdgeInsets.symmetric(vertical: 16),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            padding: const EdgeInsets.symmetric(vertical: 18),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
           ),
-          child: const Text('CANCEL',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+          child: const Text(
+            'CANCEL',
+            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+          ),
         ),
       ],
     );
@@ -720,14 +1032,21 @@ class _HomePageState extends State<HomePage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const SizedBox(height: 8),
-        Text('Server Settings',
-            textAlign: TextAlign.center,
-            style: const TextStyle(
-                fontSize: 26, fontWeight: FontWeight.bold, color: Color(0xFF32AD32))),
+        Text(
+          'Server Settings',
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            fontSize: 26,
+            fontWeight: FontWeight.bold,
+            color: Color(0xFF32AD32),
+          ),
+        ),
         const SizedBox(height: 8),
-        Text('Set the IP address of the attendance server.',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 13, color: Colors.grey[600])),
+        Text(
+          'Set the IP address of the attendance server.',
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 13, color: Colors.grey[600]),
+        ),
         const SizedBox(height: 32),
         TextField(
           controller: _serverUrlCtrl,
@@ -737,7 +1056,10 @@ class _HomePageState extends State<HomePage> {
             hintText: 'http://192.168.1.100:5000',
             labelStyle: const TextStyle(fontWeight: FontWeight.bold),
             border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-            contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 16,
+            ),
             prefixIcon: const Icon(Icons.dns),
           ),
         ),
@@ -747,24 +1069,34 @@ class _HomePageState extends State<HomePage> {
           style: ElevatedButton.styleFrom(
             backgroundColor: const Color(0xFF32AD32),
             padding: const EdgeInsets.symmetric(vertical: 16),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+            ),
           ),
-          child: const Text('SAVE',
-              style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
+          child: const Text(
+            'SAVE',
+            style: TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.bold,
+              fontSize: 16,
+            ),
+          ),
         ),
         const SizedBox(height: 12),
         OutlinedButton(
           onPressed: _goHome,
           style: OutlinedButton.styleFrom(
             padding: const EdgeInsets.symmetric(vertical: 16),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+            ),
           ),
-          child: const Text('CANCEL',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+          child: const Text(
+            'CANCEL',
+            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+          ),
         ),
       ],
     );
   }
 }
-
-
